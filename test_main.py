@@ -32,6 +32,25 @@ class TestServiceGuard(unittest.TestCase):
         mock_run.return_value = MagicMock(returncode=1)
         self.assertFalse(main.verificar_app_no_boot())
 
+    def test_mutex_bloqueia_segunda_instancia(self) -> None:
+        with patch("main.NOME_MUTEX", "Local\\ServiceGuardTeste"):
+            primeiro = main.adquirir_mutex_instancia_unica()
+            self.assertIsNotNone(primeiro)
+            self.assertIsNone(main.adquirir_mutex_instancia_unica())
+
+    def test_finalizar_lote_reporta_falhas(self) -> None:
+        app = MagicMock()
+        main.ServiceGuardApp.finalizar_lote_e_atualizar(
+            app, 3, "Start", True, ["Spooler"]
+        )
+        kwargs = app.atualizar_interface.call_args.kwargs
+        self.assertIn("2 de 3", kwargs["msg_personalizada"])
+        self.assertIn("Spooler", kwargs["msg_personalizada"])
+        self.assertTrue(kwargs["msg_erro"])
+
+        main.ServiceGuardApp.finalizar_lote_e_atualizar(app, 3, "Start", True, [])
+        self.assertFalse(app.atualizar_interface.call_args.kwargs["msg_erro"])
+
 
 if __name__ == "__main__":
     unittest.main()

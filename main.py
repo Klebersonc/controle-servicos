@@ -6,6 +6,7 @@ import ctypes
 from datetime import datetime
 import json
 import logging
+from logging.handlers import RotatingFileHandler
 import os
 import subprocess
 import sys
@@ -15,10 +16,22 @@ from tkinter import messagebox
 from typing import TypedDict
 import winreg
 
-# Configuração de log para diagnóstico seguro sem engolir erros silenciosamente
+# Log em arquivo: sob pythonw não há stderr e os avisos seriam descartados
+ARQUIVO_LOG = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "serviceguard.log"
+)
+try:
+    _handlers: list[logging.Handler] = [
+        RotatingFileHandler(
+            ARQUIVO_LOG, maxBytes=1_000_000, backupCount=1, encoding="utf-8"
+        )
+    ]
+except OSError:
+    _handlers = [logging.StreamHandler()]
 logging.basicConfig(
     level=logging.WARNING,
     format="%(asctime)s [%(levelname)s] %(message)s",
+    handlers=_handlers,
 )
 logger = logging.getLogger("ServiceGuard")
 
@@ -29,6 +42,8 @@ SLOTS_MAXIMOS = 12
 ALTURA_ESTIMADA_CARD = 76
 CREATE_NO_WINDOW = 0x08000000
 ERROR_ALREADY_EXISTS = 183
+ERROR_ACCESS_DENIED = 5
+NOME_MUTEX = "Local\\ServiceGuardControleServicosWindows"
 SW_RESTORE = 9
 TITULO_JANELA = (
     "ServiceGuard • Controle de Serviços do Windows — Desenvolvido por Kleberson Cordeiro"
@@ -727,16 +742,34 @@ class ServiceGuardApp:
                     f"{acao}-Service -Name '{nome_seguro}'{force_flag} -ErrorAction SilentlyContinue"
                 )
             sucesso_uac = executar_powershell_elevado("; ".join(comandos))
+            # SilentlyContinue esconde erros: confere o status real de cada serviço
+            esperado = "Running" if acao == "Start" else "Stopped"
+            pendente = "StartPending" if acao == "Start" else "StopPending"
+            falhas = (
+                [
+                    nome
+                    for nome in alvos
+                    if consultar_status_unico(nome) not in (esperado, pendente)
+                ]
+                if sucesso_uac
+                else []
+            )
+            if falhas:
+                logger.warning("Serviços que não atingiram %s: %s", esperado, falhas)
             self._agendar_ui(
                 lambda: self.finalizar_lote_e_atualizar(
-                    len(alvos), acao, sucesso_uac
+                    len(alvos), acao, sucesso_uac, falhas
                 )
             )
 
         threading.Thread(target=tarefa, daemon=True).start()
 
     def finalizar_lote_e_atualizar(
-        self, qtd: int = 0, acao: str = "Start", sucesso_uac: bool = True
+        self,
+        qtd: int = 0,
+        acao: str = "Start",
+        sucesso_uac: bool = True,
+        falhas: list[str] | None = None,
     ) -> None:
         self.operacao_em_andamento = False
         if not sucesso_uac:
@@ -746,13 +779,20 @@ class ServiceGuardApp:
                 fg=CORES["coral_txt"],
             )
             return
+        if falhas:
+            verbo = "iniciar" if acao == "Start" else "parar"
+            msg = (
+                f"⚠ {qtd - len(falhas)} de {qtd} OK • Falhou ao {verbo}: "
+                f"{', '.join(falhas[:4])}{'...' if len(falhas) > 4 else ''}"
+            )
+        elif acao == "Start":
+            msg = f"🚀 Inicialização forçada concluída: {qtd} serviço(s) selecionado(s) iniciados com o App!"
+        else:
+            msg = f"✔ {qtd} serviço(s) selecionado(s) parados."
         self.atualizar_interface(
             manter_scroll=True,
-            msg_personalizada=(
-                f"🚀 Inicialização forçada concluída: {qtd} serviço(s) selecionado(s) iniciados com o App!"
-                if acao == "Start"
-                else f"✔ {qtd} serviço(s) selecionado(s) parados."
-            ),
+            msg_personalizada=msg,
+            msg_erro=bool(falhas),
         )
 
     # -------------------- Filtros, Renderização e Rolagem --------------------
@@ -1041,7 +1081,10 @@ class ServiceGuardApp:
         self.rolar_lista(-1 if event.delta > 0 else 1)
 
     def atualizar_interface(
-        self, manter_scroll: bool = False, msg_personalizada: str | None = None
+        self,
+        manter_scroll: bool = False,
+        msg_personalizada: str | None = None,
+        msg_erro: bool = False,
     ) -> None:
         if self.encerrado:
             return
@@ -1077,7 +1120,8 @@ class ServiceGuardApp:
                 horario = datetime.now().strftime("%H:%M:%S")
                 if msg_personalizada:
                     self.lbl_rodape.config(
-                        text=msg_personalizada, fg=CORES["esmeralda_txt"]
+                        text=msg_personalizada,
+                        fg=CORES["coral_txt" if msg_erro else "esmeralda_txt"],
                     )
                 else:
                     self.lbl_rodape.config(
@@ -1557,15 +1601,40 @@ class ServiceGuardApp:
         self.root.focus_force()
 
 
+def adquirir_mutex_instancia_unica() -> int | None:
+    """
+    Cria o Named Mutex da instância única. Retorna o handle (manter vivo até o fim)
+    ou None se outra instância já o possui.
+    """
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateMutexW.restype = ctypes.c_void_p
+    handle = kernel32.CreateMutexW(None, False, NOME_MUTEX)
+    erro = ctypes.get_last_error()
+    # ACCESS_DENIED: o mutex existe, mas foi criado pela instância elevada (boot)
+    if not handle or erro in (ERROR_ALREADY_EXISTS, ERROR_ACCESS_DENIED):
+        if handle:
+            kernel32.CloseHandle(ctypes.c_void_p(handle))
+        return None
+    return handle
+
+
 def main() -> None:
     """Ponto de entrada principal da aplicação."""
     ativar_high_dpi()
-    if trazer_instancia_existente_para_frente():
+    mutex = adquirir_mutex_instancia_unica()
+    if mutex is None:
+        trazer_instancia_existente_para_frente()
         sys.exit(0)
 
     remover_autostart_legado_registro()
 
+    threading.excepthook = lambda a: logger.error(
+        "Erro em thread", exc_info=(a.exc_type, a.exc_value, a.exc_traceback)
+    )
     root = tk.Tk()
+    root.report_callback_exception = lambda *exc: logger.error(
+        "Erro na interface", exc_info=exc
+    )
     _app = ServiceGuardApp(root)
     root.mainloop()
 

@@ -28,6 +28,7 @@ Aplicação desktop em Python (`tkinter`) com visual de Dashboard (**Obsidian & 
 - **🛡 Elevação UAC Inteligente e Instância Única:**
   - Proteção por *Named Mutex* do Windows para impedir abertura duplicada.
   - Comandos administrativos executados via PowerShell `-EncodedCommand` (UTF-16LE Base64) e consulta rápida de status via `sc.exe query`.
+  - Avisos e erros (incluindo serviços que não iniciaram no boot) ficam em `serviceguard.log`, ao lado do `main.py`.
 
 ---
 
