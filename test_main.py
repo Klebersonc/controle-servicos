@@ -1,4 +1,6 @@
+import json
 import os
+import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -32,11 +34,49 @@ class TestServiceGuard(unittest.TestCase):
         mock_run.return_value = MagicMock(returncode=1)
         self.assertFalse(main.verificar_app_no_boot())
 
+    @patch("main.subprocess.run")
+    def test_listar_dependentes_ativos_ignora_idioma(self, mock_run: MagicMock) -> None:
+        mock_run.return_value = MagicMock(
+            stdout=(
+                "[SC] EnumDependentServices: entriesread = 2\n\n"
+                "NOME_DO_SERVIÇO: SessionEnv\nNOME_PARA_EXIBIÇÃO: Config\n"
+                "    ESTADO : 4  RUNNING\n\n"
+                "NOME_DO_SERVIÇO: Parado\nNOME_PARA_EXIBIÇÃO: X\n"
+                "    ESTADO : 1  STOPPED\n"
+            )
+        )
+        self.assertEqual(main.listar_dependentes_ativos("X"), ["SessionEnv"])
+
+    def test_carregar_selecionados_formato_antigo_e_novo(self) -> None:
+        with tempfile.TemporaryDirectory() as pasta:
+            arquivo = os.path.join(pasta, "sel.json")
+            app = MagicMock()
+            with patch("main.ARQUIVO_SELECIONADOS", arquivo):
+                with open(arquivo, "w", encoding="utf-8") as f:
+                    json.dump(["AnyDesk"], f)
+                main.ServiceGuardApp.carregar_servicos_selecionados(app)
+                self.assertEqual(app.servicos_selecionados, {"anydesk"})
+                self.assertEqual(app.start_type_original, {})
+
+                with open(arquivo, "w", encoding="utf-8") as f:
+                    json.dump({"AnyDesk": "Manual", "Outro": None}, f)
+                main.ServiceGuardApp.carregar_servicos_selecionados(app)
+                self.assertEqual(app.servicos_selecionados, {"anydesk", "outro"})
+                self.assertEqual(app.start_type_original, {"anydesk": "Manual"})
+
+                app.todos_servicos = [
+                    {"name": "AnyDesk", "display": "", "status": "", "start_type": ""}
+                ]
+                main.ServiceGuardApp.salvar_servicos_selecionados(app)
+                with open(arquivo, encoding="utf-8") as f:
+                    self.assertEqual(
+                        json.load(f), {"AnyDesk": "Manual", "outro": None}
+                    )
+
     def test_mutex_bloqueia_segunda_instancia(self) -> None:
         with patch("main.NOME_MUTEX", "Local\\ServiceGuardTeste"):
-            primeiro = main.adquirir_mutex_instancia_unica()
-            self.assertIsNotNone(primeiro)
-            self.assertIsNone(main.adquirir_mutex_instancia_unica())
+            self.assertFalse(main.existe_outra_instancia())
+            self.assertTrue(main.existe_outra_instancia())
 
     def test_finalizar_lote_reporta_falhas(self) -> None:
         app = MagicMock()

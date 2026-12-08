@@ -1,20 +1,21 @@
 from __future__ import annotations
 
 import base64
-from collections.abc import Callable
 import ctypes
-from datetime import datetime
 import json
 import logging
-from logging.handlers import RotatingFileHandler
 import os
 import subprocess
 import sys
 import threading
 import tkinter as tk
-from tkinter import messagebox
-from typing import TypedDict
 import winreg
+from collections.abc import Callable
+from datetime import datetime
+from functools import partial
+from logging.handlers import RotatingFileHandler
+from tkinter import messagebox
+from typing import Literal, TypedDict
 
 # Log em arquivo: sob pythonw não há stderr e os avisos seriam descartados
 ARQUIVO_LOG = os.path.join(
@@ -43,6 +44,7 @@ ALTURA_ESTIMADA_CARD = 76
 CREATE_NO_WINDOW = 0x08000000
 ERROR_ALREADY_EXISTS = 183
 ERROR_ACCESS_DENIED = 5
+TIPOS_INICIO = ("Automatic", "Manual", "Disabled")
 NOME_MUTEX = "Local\\ServiceGuardControleServicosWindows"
 SW_RESTORE = 9
 TITULO_JANELA = (
@@ -163,6 +165,7 @@ def verificar_app_no_boot() -> bool:
             ["schtasks", "/Query", "/TN", TASK_SCH_NAME],
             capture_output=True,
             creationflags=CREATE_NO_WINDOW,
+            check=False,
         )
         return res.returncode == 0
     except OSError as exc:
@@ -214,9 +217,7 @@ def ler_start_type_registro(nome_servico: str, fallback: str = "Manual") -> str:
             valor, _ = winreg.QueryValueEx(chave, "Start")
             return mapa.get(int(valor), fallback)
     except OSError:
-        return (
-            fallback if fallback in ("Automatic", "Manual", "Disabled") else "Manual"
-        )
+        return fallback if fallback in TIPOS_INICIO else "Manual"
 
 
 def consultar_status_unico(nome_servico: str) -> str | None:
@@ -228,6 +229,7 @@ def consultar_status_unico(nome_servico: str) -> str | None:
         encoding="utf-8",
         errors="replace",
         creationflags=CREATE_NO_WINDOW,
+        check=False,
     )
     saida = res.stdout.upper()
     if "RUNNING" in saida:
@@ -239,6 +241,28 @@ def consultar_status_unico(nome_servico: str) -> str | None:
     if "STOP_PENDING" in saida:
         return "StopPending"
     return None
+
+
+def listar_dependentes_ativos(nome_servico: str) -> list[str]:
+    """Lista os serviços em execução que dependem deste (o Stop -Force também os para)."""
+    res = subprocess.run(
+        ["sc.exe", "enumdepend", nome_servico, "65536"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        creationflags=CREATE_NO_WINDOW,
+        check=False,
+    )
+    ativos: list[str] = []
+    # rótulos vêm traduzidos (NOME_DO_SERVIÇO / SERVICE_NAME): usa só a estrutura dos blocos
+    for bloco in res.stdout.replace("\r", "").split("\n\n"):
+        linhas = [linha for linha in bloco.split("\n") if linha.strip()]
+        if not linhas or linhas[0].startswith("[SC]") or ":" not in linhas[0]:
+            continue
+        if "RUNNING" in bloco:
+            ativos.append(linhas[0].split(":", 1)[1].strip())
+    return ativos
 
 
 def executar_powershell_elevado(ps_cmd: str) -> bool:
@@ -259,7 +283,7 @@ def executar_powershell_elevado(ps_cmd: str) -> bool:
         )
         cmd = ["powershell", "-NoProfile", "-Command", comando_runas]
     res = subprocess.run(
-        cmd, capture_output=True, text=True, creationflags=CREATE_NO_WINDOW
+        cmd, capture_output=True, text=True, creationflags=CREATE_NO_WINDOW, check=False
     )
     return res.returncode == 0
 
@@ -322,6 +346,8 @@ class ServiceGuardApp:
         self.todos_servicos: list[ServicoInfo] = []
         self.servicos_filtrados: list[ServicoInfo] = []
         self.servicos_selecionados: set[str] = set()
+        # tipo de início antes de o app forçar Automatic, para restaurar ao remover da aba
+        self.start_type_original: dict[str, str] = {}
         self.filtro_atual: str = "all"
         self.scroll_offset: int = 0
         self.num_slots_visiveis: int = SLOTS_MINIMOS
@@ -373,31 +399,42 @@ class ServiceGuardApp:
 
     # -------------------- Persistência JSON --------------------
     def carregar_servicos_selecionados(self) -> None:
-        """Carrega do arquivo JSON a lista de serviços selecionados pelo usuário no app."""
-        if os.path.exists(ARQUIVO_SELECIONADOS):
-            try:
-                with open(ARQUIVO_SELECIONADOS, "r", encoding="utf-8") as arq:
-                    dados = json.load(arq)
-                    if isinstance(dados, list):
-                        self.servicos_selecionados = {
-                            str(item).strip().lower()
-                            for item in dados
-                            if str(item).strip()
-                        }
-                        return
-            except (OSError, json.JSONDecodeError) as exc:
-                logger.warning("Erro ao ler %s: %s", ARQUIVO_SELECIONADOS, exc)
+        """
+        Carrega do JSON os serviços selecionados no app. Formato atual:
+        {"Nome": "TipoDeInícioOriginal" | null}; o formato antigo (lista de nomes) também é aceito.
+        """
         self.servicos_selecionados = set()
+        self.start_type_original = {}
+        if not os.path.exists(ARQUIVO_SELECIONADOS):
+            return
+        try:
+            with open(ARQUIVO_SELECIONADOS, "r", encoding="utf-8") as arq:
+                dados = json.load(arq)
+        except (OSError, json.JSONDecodeError) as exc:
+            logger.warning("Erro ao ler %s: %s", ARQUIVO_SELECIONADOS, exc)
+            return
+        if isinstance(dados, list):
+            dados = dict.fromkeys(dados)
+        if not isinstance(dados, dict):
+            return
+        for nome, original in dados.items():
+            chave = str(nome).strip().lower()
+            if not chave:
+                continue
+            self.servicos_selecionados.add(chave)
+            if original in TIPOS_INICIO:
+                self.start_type_original[chave] = original
 
     def salvar_servicos_selecionados(self) -> None:
-        """Salva no arquivo JSON os serviços selecionados pelo usuário no app."""
+        """Salva no arquivo JSON os serviços selecionados e seu tipo de início original."""
         try:
             map_nomes = {s["name"].lower(): s["name"] for s in self.todos_servicos}
-            lista_salvar = sorted(
-                [map_nomes.get(n, n) for n in self.servicos_selecionados]
-            )
+            dados = {
+                map_nomes.get(n, n): self.start_type_original.get(n)
+                for n in sorted(self.servicos_selecionados)
+            }
             with open(ARQUIVO_SELECIONADOS, "w", encoding="utf-8") as arq:
-                json.dump(lista_salvar, arq, ensure_ascii=False, indent=2)
+                json.dump(dados, arq, ensure_ascii=False, indent=2)
         except OSError as exc:
             logger.error("Erro ao salvar %s: %s", ARQUIVO_SELECIONADOS, exc)
             messagebox.showwarning(
@@ -520,6 +557,7 @@ class ServiceGuardApp:
             encoding="utf-8",
             errors="replace",
             creationflags=CREATE_NO_WINDOW,
+            check=False,
         )
         lista_final: list[ServicoInfo] = []
         saida = res.stdout.strip()
@@ -567,14 +605,21 @@ class ServiceGuardApp:
         chave = nome_servico.lower()
         if chave in self.servicos_selecionados:
             self.servicos_selecionados.discard(chave)
+            original = self.start_type_original.pop(chave, None)
             self.salvar_servicos_selecionados()
             self.aplicar_filtros(resetar_scroll=False)
             self.lbl_rodape.config(
                 text=f"✔ '{nome_servico}' removido da aba 'INICIAR PELO APP'.",
                 fg=CORES["ouro_txt"],
             )
+            if original and original != "Automatic":
+                self._restaurar_start_type(nome_servico, original)
             return
 
+        for srv in self.todos_servicos:
+            if srv["name"].lower() == chave:
+                self.start_type_original[chave] = srv["start_type"]
+                break
         self.servicos_selecionados.add(chave)
         self.salvar_servicos_selecionados()
         self.aplicar_filtros(resetar_scroll=False)
@@ -620,12 +665,61 @@ class ServiceGuardApp:
 
         threading.Thread(target=tarefa_add, daemon=True).start()
 
+    def _restaurar_start_type(self, nome_servico: str, original: str) -> None:
+        """Devolve ao serviço o tipo de início que ele tinha antes de entrar na aba."""
+        self.operacao_em_andamento = True
+        self.atualizar_estado_interacao()
+
+        def tarefa() -> None:
+            ps_cmd = (
+                f"Set-Service -Name '{escapar_ps(nome_servico)}' "
+                f"-StartupType {original} -ErrorAction Stop"
+            )
+            sucesso = executar_powershell_elevado(ps_cmd)
+            novo_st = ler_start_type_registro(nome_servico)
+
+            def concluir() -> None:
+                self.operacao_em_andamento = False
+                for srv in self.todos_servicos:
+                    if srv["name"].lower() == nome_servico.lower():
+                        srv["start_type"] = novo_st
+                        break
+                self.aplicar_filtros(resetar_scroll=False)
+                if sucesso and novo_st == original:
+                    self.lbl_rodape.config(
+                        text=f"✔ '{nome_servico}' removido da aba e voltou para início {original}.",
+                        fg=CORES["ouro_txt"],
+                    )
+                else:
+                    logger.warning(
+                        "Não foi possível restaurar %s para %s", nome_servico, original
+                    )
+                    self.lbl_rodape.config(
+                        text=f"⚠ '{nome_servico}' removido da aba, mas continua {novo_st} (UAC cancelado ou sem permissão).",
+                        fg=CORES["coral_txt"],
+                    )
+
+            self._agendar_ui(concluir)
+
+        threading.Thread(target=tarefa, daemon=True).start()
+
     def controlar_servico(
         self, nome_servico: str, acao: str, start_type_atual: str = "Manual"
     ) -> None:
         """Inicia ou para um serviço do Windows."""
         if self.operacao_em_andamento:
             return
+        if acao == "Stop":
+            dependentes = listar_dependentes_ativos(nome_servico)
+            if dependentes and not messagebox.askyesno(
+                "Confirmar parada",
+                f"Parar '{nome_servico}' também vai parar {len(dependentes)} serviço(s) que dependem dele:\n\n"
+                + "\n".join(f"• {d}" for d in dependentes[:15])
+                + ("\n• ..." if len(dependentes) > 15 else "")
+                + "\n\nDeseja continuar?",
+                icon="warning",
+            ):
+                return
         self.operacao_em_andamento = True
         self.atualizar_estado_interacao()
 
@@ -706,7 +800,17 @@ class ServiceGuardApp:
                 )
             return
 
-        if acao == "Start" and automatico_no_boot and "--boot" not in sys.argv:
+        if acao == "Stop" and not messagebox.askyesno(
+            "Confirmar parada em lote",
+            f"Parar os {len(alvos)} serviço(s) da aba 'INICIAR PELO APP'?\n\n"
+            + "\n".join(f"• {n}" for n in alvos[:15])
+            + ("\n• ..." if len(alvos) > 15 else "")
+            + "\n\nServiços que dependem deles também serão parados.",
+            icon="warning",
+        ):
+            return
+
+        if acao == "Start" and automatico_no_boot:
             precisam_acao = [
                 s["name"]
                 for s in self.todos_servicos
@@ -797,7 +901,7 @@ class ServiceGuardApp:
 
     # -------------------- Filtros, Renderização e Rolagem --------------------
     def atualizar_estado_interacao(self) -> None:
-        estado = "disabled" if self.operacao_em_andamento else "normal"
+        estado: Literal["disabled", "normal"] = "disabled" if self.operacao_em_andamento else "normal"
         self.btn_atualizar.config(state=estado)
         self.btn_lote_iniciar.config(state=estado)
         self.btn_lote_parar.config(state=estado)
@@ -872,7 +976,7 @@ class ServiceGuardApp:
 
         self.renderizar_slots()
 
-    def selecionar_filtro(self, novo_filtro: str) -> None:
+    def selecionar_filtro(self, novo_filtro: str, _evento: object = None) -> None:
         self.filtro_atual = novo_filtro
         self.aplicar_filtros(resetar_scroll=True)
 
@@ -937,7 +1041,7 @@ class ServiceGuardApp:
         altura = max(self.scrollbar_canvas.winfo_height(), 1)
         frac = max(0.0, min(1.0, event.y / altura))
         max_offset = max(0, total - self.num_slots_visiveis)
-        self.scroll_offset = int(round(frac * max_offset))
+        self.scroll_offset = round(frac * max_offset)
         self.renderizar_slots()
 
     def renderizar_slots(self) -> None:
@@ -999,13 +1103,13 @@ class ServiceGuardApp:
                 )
 
             slot["btn_iniciar"].config(
-                command=lambda n=srv["name"], st=srv["start_type"]: self.controlar_servico(
-                    n, "Start", st
+                command=partial(
+                    self.controlar_servico, srv["name"], "Start", srv["start_type"]
                 ),
             )
             slot["btn_parar"].config(
-                command=lambda n=srv["name"], st=srv["start_type"]: self.controlar_servico(
-                    n, "Stop", st
+                command=partial(
+                    self.controlar_servico, srv["name"], "Stop", srv["start_type"]
                 ),
             )
 
@@ -1021,7 +1125,7 @@ class ServiceGuardApp:
                     text="★ Remover da Aba",
                     bg=CORES["ouro_bg"],
                     fg=CORES["ouro_txt"],
-                    command=lambda n=srv["name"]: self.alternar_selecao_servico_boot(n),
+                    command=partial(self.alternar_selecao_servico_boot, srv["name"]),
                 )
             else:
                 start_type = srv["start_type"]
@@ -1049,7 +1153,7 @@ class ServiceGuardApp:
                     text="⭐ + Iniciar pelo App",
                     bg=CORES["indigo"],
                     fg="#ffffff",
-                    command=lambda n=srv["name"]: self.alternar_selecao_servico_boot(n),
+                    command=partial(self.alternar_selecao_servico_boot, srv["name"]),
                 )
 
         if total == 0:
@@ -1141,6 +1245,14 @@ class ServiceGuardApp:
                     self.verificacao_boot_realizada = True
                     if self.servicos_selecionados:
                         self.forcar_acao_selecionados("Start", automatico_no_boot=True)
+                elif is_admin() and any(
+                    s["status"] != "Running"
+                    for s in self.todos_servicos
+                    if s["name"].lower() in self.servicos_selecionados
+                ):
+                    # vigia: religa selecionados que caíram; só como Admin para não pedir UAC a cada 5 min
+                    logger.warning("Serviço(s) selecionado(s) parado(s); reiniciando.")
+                    self.forcar_acao_selecionados("Start", automatico_no_boot=True)
 
             self._agendar_ui(aplicar_na_tela)
 
@@ -1293,7 +1405,7 @@ class ServiceGuardApp:
 
             for widget in (borda_k, card_k, lbl_t, lbl_v):
                 widget.bind(
-                    "<Button-1>", lambda _e, c=chave_k: self.selecionar_filtro(c)
+                    "<Button-1>", partial(self.selecionar_filtro, chave_k)
                 )
 
             self.kpis_widgets[chave_k] = {
@@ -1601,40 +1713,53 @@ class ServiceGuardApp:
         self.root.focus_force()
 
 
-def adquirir_mutex_instancia_unica() -> int | None:
+_mutex_handle: int | None = None  # mantido vivo enquanto o processo existir
+
+
+def existe_outra_instancia() -> bool:
     """
-    Cria o Named Mutex da instância única. Retorna o handle (manter vivo até o fim)
-    ou None se outra instância já o possui.
+    Cria o Named Mutex da instância única e retorna True se outra instância já o possui.
+    Se o mutex não puder ser criado por outro motivo, registra no log e deixa o app abrir.
     """
+    global _mutex_handle
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel32.CreateMutexW.restype = ctypes.c_void_p
     handle = kernel32.CreateMutexW(None, False, NOME_MUTEX)
     erro = ctypes.get_last_error()
     # ACCESS_DENIED: o mutex existe, mas foi criado pela instância elevada (boot)
-    if not handle or erro in (ERROR_ALREADY_EXISTS, ERROR_ACCESS_DENIED):
+    if erro in (ERROR_ALREADY_EXISTS, ERROR_ACCESS_DENIED):
         if handle:
             kernel32.CloseHandle(ctypes.c_void_p(handle))
-        return None
-    return handle
+        return True
+    if not handle:
+        logger.error("Falha ao criar o mutex de instância única (erro %s)", erro)
+        return False
+    _mutex_handle = handle
+    return False
+
+
+def registrar_erro_thread(args: threading.ExceptHookArgs) -> None:
+    logger.error("Erro em thread", exc_info=args.exc_value)
 
 
 def main() -> None:
     """Ponto de entrada principal da aplicação."""
     ativar_high_dpi()
-    mutex = adquirir_mutex_instancia_unica()
-    if mutex is None:
+    if existe_outra_instancia():
         trazer_instancia_existente_para_frente()
         sys.exit(0)
 
     remover_autostart_legado_registro()
 
-    threading.excepthook = lambda a: logger.error(
-        "Erro em thread", exc_info=(a.exc_type, a.exc_value, a.exc_traceback)
-    )
+    threading.excepthook = registrar_erro_thread
     root = tk.Tk()
-    root.report_callback_exception = lambda *exc: logger.error(
-        "Erro na interface", exc_info=exc
-    )
+
+    def registrar_erro_ui(
+        _tipo: type[BaseException], valor: BaseException, _tb: object
+    ) -> None:
+        logger.error("Erro na interface", exc_info=valor)
+
+    root.report_callback_exception = registrar_erro_ui  # type: ignore[assignment,method-assign]
     _app = ServiceGuardApp(root)
     root.mainloop()
 
